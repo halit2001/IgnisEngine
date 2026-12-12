@@ -1,0 +1,22 @@
+# Build outputs
+[Dd]ebug/
+[Rr]elease/
+x64/
+x86/
+*.obj
+*.ilk
+*.pdb
+*.tlog
+*.lastbuildstate
+*.log
+*.exe
+*.dll
+*.lib
+
+# Visual Studio cache / user files
+.vs/
+*.user
+*.suo
+*.ipch
+*.db
+*.opendb
