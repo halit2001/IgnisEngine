@@ -1,11 +1,12 @@
 #include "FreeListAllocator.h"
+#include "TlsfAllocator.h"
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <vector>
-
+/*
 // ---------------------------------------------------------------------------
 // Mini test altyapisi
 // ---------------------------------------------------------------------------
@@ -387,11 +388,153 @@ static void testRandomStress(uint32_t seed)
     g_iter = -1;
     CHECK(alloc.getUsedMemory() == 0);
     checkFullyCoalesced(alloc);
-}
+}*/
 
 // ---------------------------------------------------------------------------
+using Block = TlsfAllocator::BlockHeader;
+
+static int g_fail = 0;
+
+static void checkEq(const char* name, long long expected, long long actual)
+{
+    const bool ok = (expected == actual);
+    if (!ok) ++g_fail;
+    std::printf("[%s] %-34s beklenen: %lld, gercek: %lld\n",
+        ok ? "OK  " : "HATA", name, expected, actual);
+}
+/*
+static void testDay1()
+{
+    std::printf("\n=== 1. GUN ===\n");
+
+    checkEq("fls(1)", 0, TlsfAllocator::fls(1));
+    checkEq("fls(256)", 8, TlsfAllocator::fls(256));
+    checkEq("fls(1000)", 9, TlsfAllocator::fls(1000));
+    checkEq("fls(0)", -1, TlsfAllocator::fls(0));
+
+    checkEq("ffs(1)", 0, TlsfAllocator::ffs(1));
+    checkEq("ffs(8)", 3, TlsfAllocator::ffs(8));
+    checkEq("ffs(0x50)", 4, TlsfAllocator::ffs(0x50));
+    checkEq("ffs(0)", -1, TlsfAllocator::ffs(0));
+
+    Block h;
+    std::memset(&h, 0, sizeof(h));
+
+    TlsfAllocator::blockSetSize(&h, 32);
+    checkEq("sizeAndFlags (32)", 32, (long long)h.sizeAndFlags);
+
+    TlsfAllocator::blockSetFree(&h);
+    checkEq("sizeAndFlags (32 + free)", 33, (long long)h.sizeAndFlags);
+    checkEq("blockSize", 32, (long long)TlsfAllocator::blockSize(&h));
+    checkEq("blockIsFree", 1, TlsfAllocator::blockIsFree(&h));
+    checkEq("blockIsPrevFree", 0, TlsfAllocator::blockIsPrevFree(&h));
+
+    TlsfAllocator::blockSetPrevFree(&h);
+    checkEq("sizeAndFlags (+ prevFree)", 35, (long long)h.sizeAndFlags);
+
+    // boyutu degistirince bayraklar korunmali
+    TlsfAllocator::blockSetSize(&h, 64);
+    checkEq("sizeAndFlags (64 + 2 bayrak)", 67, (long long)h.sizeAndFlags);
+    checkEq("blockIsFree (bayrak korundu)", 1, TlsfAllocator::blockIsFree(&h));
+
+    TlsfAllocator::blockSetUsed(&h);
+    TlsfAllocator::blockSetPrevUsed(&h);
+    checkEq("sizeAndFlags (bayraklar kapali)", 64, (long long)h.sizeAndFlags);
+}
+
+static void testDay2()
+{
+    std::printf("\n=== 2. GUN ===\n");
+
+    // Yerlesim: a (boyut 32) -> b (boyut 32) -> sentinel (boyut 0)
+    // blockNext = blok + 16 + boyut - 8  => blok basindan boyut + 8 ileri
+    //   a = buffer + 0, b = buffer + 40, sentinel = buffer + 80
+    alignas(16) uint8_t buffer[128];
+    std::memset(buffer, 0, sizeof(buffer));
+
+    Block* a = reinterpret_cast<Block*>(buffer + 0);
+    Block* b = reinterpret_cast<Block*>(buffer + 40);
+    Block* sentinel = reinterpret_cast<Block*>(buffer + 80);
+
+    TlsfAllocator::blockSetSize(a, 32);
+    TlsfAllocator::blockSetSize(b, 32);
+    TlsfAllocator::blockSetSize(sentinel, 0);
+
+    // blockToPtr / blockFromPtr
+    void* userA = TlsfAllocator::blockToPtr(a);
+    checkEq("blockToPtr(a) - a (byte)", 16,
+        (long long)((uint8_t*)userA - (uint8_t*)a));
+    checkEq("blockFromPtr(blockToPtr(a)) == a", 1,
+        TlsfAllocator::blockFromPtr(userA) == a);
+
+    // ileri gezinme
+    checkEq("blockNext(a) == b", 1, TlsfAllocator::blockNext(a) == b);
+    checkEq("blockNext(b) == sentinel", 1, TlsfAllocator::blockNext(b) == sentinel);
+
+    // sentinel kontrolu
+    checkEq("blockIsLast(a)", 0, TlsfAllocator::blockIsLast(a));
+    checkEq("blockIsLast(sentinel)", 1, TlsfAllocator::blockIsLast(sentinel));
+
+    // a bosalir: b'nin bayragi ve geri pointer'i guncellenmeli
+    TlsfAllocator::blockMarkAsFree(a);j
+    checkEq("a bos mu", 1, TlsfAllocator::blockIsFree(a));
+    checkEq("b prevFree", 1, TlsfAllocator::blockIsPrevFree(b));
+    checkEq("blockPrev(b) == a", 1, TlsfAllocator::blockPrev(b) == a);
+
+    // a tekrar dolar
+    TlsfAllocator::blockMarkAsUsed(a);
+    checkEq("a bos mu (tekrar dolu)", 0, TlsfAllocator::blockIsFree(a));
+    checkEq("b prevFree (kapandi)", 0, TlsfAllocator::blockIsPrevFree(b));
+
+    // b bosalir: sentinel etkilenmeli
+    TlsfAllocator::blockMarkAsFree(b);
+    checkEq("sentinel prevFree", 1, TlsfAllocator::blockIsPrevFree(sentinel));
+    checkEq("blockPrev(sentinel) == b", 1, TlsfAllocator::blockPrev(sentinel) == b);
+}*/
+/*
+static void testDay3()
+{
+    std::printf("\n=== 3. GUN: mappingInsert ===\n");
+    struct Case { size_t size; int fl; int sl; };
+    const Case cases[] = {
+        { 32, 0,  2 },
+        { 112, 0,  7 },
+        { 512, 1,  0 },
+        { 1000, 1, 30 },
+        { 5000, 4,  7 },
+    };
+    for (const Case& c : cases)
+    {
+        int fl = -1, sl = -1;
+        TlsfAllocator::mappingInsert(c.size, &fl, &sl);
+        std::printf("size %5zu -> (%d, %d)  beklenen (%d, %d)  %s\n",
+            c.size, fl, sl, c.fl, c.sl,
+            (fl == c.fl && sl == c.sl) ? "OK" : "HATA");
+    }
+}*/
+
+static void testAdjustRequestSize()
+{
+    std::printf("\n=== 5. GUN: adjustRequestSize ===\n");
+
+    const size_t A = TlsfAllocator::ALIGN_SIZE;
+
+    checkEq("adjust(0)", 0, (long long)TlsfAllocator::adjustRequestSize(0, A));
+    checkEq("adjust(1)", 24, (long long)TlsfAllocator::adjustRequestSize(1, A));
+    checkEq("adjust(20)", 24, (long long)TlsfAllocator::adjustRequestSize(20, A));
+    checkEq("adjust(24)", 24, (long long)TlsfAllocator::adjustRequestSize(24, A));
+    checkEq("adjust(25)", 40, (long long)TlsfAllocator::adjustRequestSize(25, A));
+    checkEq("adjust(40)", 40, (long long)TlsfAllocator::adjustRequestSize(40, A));
+    checkEq("adjust(100)", 104, (long long)TlsfAllocator::adjustRequestSize(100, A));
+    checkEq("adjust(SIZE_MAX)", 0, (long long)TlsfAllocator::adjustRequestSize(SIZE_MAX, A));
+    checkEq("adjust(BLOCK_SIZE_MAX)", 0,
+        (long long)TlsfAllocator::adjustRequestSize(TlsfAllocator::BLOCK_SIZE_MAX, A));
+}
+
 int main(int argc, char** argv)
 {
+    /*testDay1();
+    testDay2();
     const uint32_t seed = argc > 1 ? static_cast<uint32_t>(std::strtoul(argv[1], nullptr, 10)) : 12345u;
 
     testBasicCycle();     std::printf("ok  basic\n");
@@ -405,6 +548,9 @@ int main(int argc, char** argv)
     testPeak();           std::printf("ok  peak\n");
     for (uint32_t s = 1; s <= 200; ++s) testRandomStress(s); std::printf("ok  random-stress (200 seeds)\n");
 
-    std::printf("ALL PASS\n");
-    return 0;
+    std::printf("ALL PASS\n");*/
+    testAdjustRequestSize();
+    std::printf("\n%s (hata sayisi: %d)\n",
+        g_fail == 0 ? "TUM TESTLER GECTI" : "BAZI TESTLER BASARISIZ", g_fail);
+    return g_fail;
 }

@@ -3,5 +3,5 @@
     <Platform Name="x64" />
     <Platform Name="x86" />
   </Configurations>
-  <Project Path="IgnisEngine/IgnisEngine.vcxproj" />
+  <Project Path="IgnisEngine/IgnisEngine.vcxproj" Id="9410a735-00e6-4503-91cf-10d502a42b79" />
 </Solution>
