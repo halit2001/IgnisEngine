@@ -2,51 +2,188 @@
 #include <bit>
 #include <cassert>
 #include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <new>
 
 TlsfAllocator::TlsfAllocator(size_t poolSize)
 {
+    const size_t controlSize = alignUp(sizeof(Control), ALIGN_SIZE);
+    m_memory = static_cast<uint8_t*>(::operator new(controlSize + poolSize, std::align_val_t(ALIGN_SIZE)));
+    m_poolSize = poolSize;
+    m_control = new (m_memory) Control;
+    controlConstruct();
+    createWithPool(m_memory + controlSize, poolSize);
 }
 
 TlsfAllocator::~TlsfAllocator()
 {
+    ::operator delete(m_memory, std::align_val_t(ALIGN_SIZE));
+    m_memory = nullptr;
+    m_control = nullptr;
 }
 
 void* TlsfAllocator::allocate(size_t size)
 {
-    return nullptr;
+    assert(m_control != nullptr);
+
+    size_t adjusted = adjustRequestSize(size, ALIGN_SIZE);
+    if (adjusted == 0) return nullptr;
+
+    BlockHeader* block = blockLocateFree(adjusted);
+    if (!block) return nullptr;
+
+    void* ptr = blockPrepareUsed(block, adjusted);
+    assert(ptr != nullptr && "ptr is nullptr");
+    assert((reinterpret_cast<uintptr_t>(ptr) & (ALIGN_SIZE - 1)) == 0);
+
+    m_usedMemory += blockSize(block);
+    m_peakUsed = std::max(m_peakUsed, m_usedMemory);
+    ++m_allocCount;
+
+    return ptr;
 }
 
 void TlsfAllocator::deallocate(void* ptr)
 {
+    assert(m_control != nullptr);
+    if (ptr == nullptr) return;
+
+    assert(owns(ptr) && "ptr does not belong to this pool");
+
+    BlockHeader* block = blockFromPtr(ptr);
+    assert(!blockIsFree(block) && "Double free: block is already free");
+
+    const size_t freedSize = blockSize(block);
+    assert(freedSize >= BLOCK_SIZE_MIN);
+    assert(m_usedMemory >= freedSize && m_allocCount > 0);
+
+    blockMarkAsFree(block);
+    block = blockMergePrev(block);
+    block = blockMergeNext(block);
+    blockInsert(block);
+
+    m_usedMemory -= freedSize;
+    --m_allocCount;
 }
 
 void* TlsfAllocator::allocateAligned(size_t size, size_t alignment)
 {
-    return nullptr;
+    assert(m_control != nullptr);
+
+    if (size == 0 || !isPowerOfTwo(alignment)) return nullptr;
+    if (alignment <= ALIGN_SIZE) return allocate(size);
+
+    const size_t adjusted = adjustRequestSize(size, ALIGN_SIZE);
+    if (adjusted == 0) return nullptr;
+
+    if (alignment > BLOCK_SIZE_MAX - GAP_MINIMUM || adjusted > BLOCK_SIZE_MAX - alignment - GAP_MINIMUM) return nullptr;
+
+    const size_t sizeWithGap = adjustRequestSize(size + alignment + GAP_MINIMUM, ALIGN_SIZE);
+    if (sizeWithGap == 0) return nullptr;
+
+    BlockHeader* block = blockLocateFree(sizeWithGap);
+    if (!block) return nullptr;
+
+    const uintptr_t ptr = reinterpret_cast<uintptr_t>(blockToPtr(block));
+    uintptr_t aligned = alignUp(ptr, alignment);
+    size_t gap = aligned - ptr;
+
+    if (gap != 0 && gap < GAP_MINIMUM)
+    {
+        aligned += alignment;
+        gap = aligned - ptr;
+    }
+
+    if (gap != 0)  block = blockTrimFreeLeading(block, gap);
+
+    void* resultPtr = blockPrepareUsed(block, adjusted);
+    assert(resultPtr != nullptr);
+    assert((reinterpret_cast<uintptr_t>(resultPtr) & (alignment - 1)) == 0);
+
+    m_usedMemory += blockSize(block);
+    m_peakUsed = std::max(m_peakUsed, m_usedMemory);
+    ++m_allocCount;
+
+    return resultPtr;
 }
 
 void* TlsfAllocator::reallocate(void* ptr, size_t newSize)
 {
-    return nullptr;
+    assert(m_control != nullptr);
+
+    if (ptr == nullptr) return allocate(newSize);
+
+    if (newSize == 0)
+    {
+        deallocate(ptr);
+        return nullptr;
+    }
+
+    assert(owns(ptr));
+    BlockHeader* block = blockFromPtr(ptr);
+    assert(!blockIsFree(block));
+
+    const size_t adjusted = adjustRequestSize(newSize, ALIGN_SIZE);
+    if (adjusted == 0) return nullptr;
+
+    const size_t currentBlockSize = blockSize(block);
+    BlockHeader* next = blockNext(block);
+    const size_t combinedBlockSize = currentBlockSize + (blockIsFree(next) ? blockSize(next) + BLOCK_HEADER_OVERHEAD : 0);
+
+    if (adjusted <= combinedBlockSize)
+    {
+        if (adjusted > currentBlockSize)
+        {
+            blockMergeNext(block);
+            blockMarkAsUsed(block);
+        }
+
+        blockTrimUsed(block, adjusted);
+
+        const size_t finalBlockSize = blockSize(block);
+        m_usedMemory = m_usedMemory - currentBlockSize + finalBlockSize;
+        m_peakUsed = std::max(m_peakUsed, m_usedMemory);
+
+        return ptr;
+    }
+
+    void* newPtr = allocate(newSize);
+    if (newPtr == nullptr) return nullptr;
+
+    std::memcpy(newPtr, ptr, currentBlockSize);
+    deallocate(ptr);
+
+    return newPtr;
 }
 
 void TlsfAllocator::reset()
 {
+    assert(m_control != nullptr && m_memory != nullptr);
+    const size_t controlSize = alignUp(sizeof(Control), ALIGN_SIZE);
+    m_usedMemory = 0;
+    m_peakUsed = 0;
+    m_allocCount = 0;
+    controlConstruct();
+    createWithPool(m_memory + controlSize, m_poolSize);
 }
 
 bool TlsfAllocator::owns(const void* ptr) const
 {
-    return false;
+    if (!ptr || !m_memory) return false;
+    const size_t controlSize = alignUp(sizeof(Control), ALIGN_SIZE);
+    const uint8_t* poolBegin = m_memory + controlSize;
+    const uint8_t* poolEnd = poolBegin + m_poolSize;
+    const uint8_t* p = static_cast<const uint8_t*>(ptr);
+
+    return p >= poolBegin && p < poolEnd;
 }
 
-size_t TlsfAllocator::getAllocationSize(const void* ptr) const
+size_t TlsfAllocator::getAllocationSize(void* ptr) 
 {
-    return 0;
-}
-
-bool TlsfAllocator::validate() const
-{
-    return false;
+    if (!ptr || !owns(ptr)) return 0;
+    BlockHeader* block = blockFromPtr(ptr);
+    return blockSize(block);
 }
 
 void TlsfAllocator::debugPrint(const char* label) const
@@ -442,7 +579,8 @@ void TlsfAllocator::createWithPool(void* mem, size_t bytes)
     assert((reinterpret_cast<uintptr_t>(mem) & (ALIGN_SIZE - 1)) == 0 && "Pool memory must be 16-byte aligned");
 
     const size_t alignedBytes = alignDown(bytes, ALIGN_SIZE);
-    constexpr size_t poolOverhead = 24;
+    constexpr size_t poolOverhead = BLOCK_START_OFFSET - BLOCK_HEADER_OVERHEAD + BLOCK_START_OFFSET;
+    static_assert(poolOverhead == 24);
     assert(alignedBytes >= poolOverhead + BLOCK_SIZE_MIN && "Pool size is too small");
 
     const size_t initialBlockSize = alignedBytes - poolOverhead;
@@ -557,32 +695,48 @@ void TlsfAllocator::blockTrimUsed(BlockHeader* block, size_t size)
     }
 }
 
-bool TlsfAllocator::validateBlock(const BlockHeader* block) const
+TlsfAllocator::BlockHeader* TlsfAllocator::blockTrimFreeLeading(BlockHeader* block, size_t gap)
 {
-    return false;
-}
+    assert(block != nullptr);
+    assert(blockIsFree(block));
+    assert((gap & (ALIGN_SIZE - 1)) == 0);
+    assert(gap >= GAP_MINIMUM);
 
-bool TlsfAllocator::validateBitmaps() const
-{
-    return false;
+    const size_t leadSize = gap - BLOCK_HEADER_OVERHEAD;
+    assert(blockCanSplit(block, leadSize));
+
+    BlockHeader* remaining = blockSplit(block, leadSize);
+    blockSetPrevFree(remaining);
+    blockLinkNext(block);
+
+    blockInsert(block);
+
+    return remaining;
 }
 
 size_t TlsfAllocator::getTotalSize() const { return m_poolSize; }
 size_t TlsfAllocator::getUsedMemory() const { return m_usedMemory; }
-size_t TlsfAllocator::getFreeMemory() const { return m_poolSize - m_usedMemory; }
-size_t TlsfAllocator::getPeakUsedMemory() const { return m_peakUsed; }
 
-size_t TlsfAllocator::getAllocationCount() const { m_allocCount; }
+size_t TlsfAllocator::getFreeMemory() const
+{
+    constexpr size_t poolOverhead = BLOCK_START_OFFSET - BLOCK_HEADER_OVERHEAD + BLOCK_START_OFFSET;
+    const size_t usablePool = alignDown(m_poolSize, ALIGN_SIZE) - poolOverhead;
+    return usablePool - m_usedMemory;
+}
+
+size_t TlsfAllocator::getPeakUsedMemory() const { return m_peakUsed; }
+size_t TlsfAllocator::getAllocationCount() const { return m_allocCount; }
+
 size_t TlsfAllocator::getLargestFreeBlock() const
 {
     if (!m_control || m_control->flBitmap == 0) return 0;
 
     const int fl = fls(m_control->flBitmap);
-    assert(fl >= 0 && fl <= FL_INDEX_COUNT);
+    assert(fl >= 0 && fl < FL_INDEX_COUNT);
 
     const uint32_t slMap = m_control->slBitmap[fl];
     const int sl = fls(slMap);
-    assert(sl >= 0 && sl <= SL_INDEX_COUNT);
+    assert(sl >= 0 && sl < SL_INDEX_COUNT);
 
     size_t maxSize = 0;
     for (const BlockHeader* current = m_control->blocks[fl][sl]; current != &m_control->nullBlock; current = current->nextFree)
@@ -595,5 +749,141 @@ size_t TlsfAllocator::getLargestFreeBlock() const
 
 float TlsfAllocator::getFragmentationRatio() const
 {
-    return 0.0f;
+    const size_t freeMem = getFreeMemory();
+    if (freeMem == 0) return 0.0f;
+    const size_t largest = getLargestFreeBlock();
+    return 1.0f - (static_cast<float>(largest) / static_cast<float>(freeMem));
 }
+
+#define TLSF_VALIDATE(cond)                                                      \
+    do {                                                                         \
+        if (!(cond)) {                                                           \
+            std::printf("TLSF validate HATA: %s  (satir %d)\n", #cond, __LINE__); \
+            return false;                                                        \
+        }                                                                        \
+    } while (0)
+
+bool TlsfAllocator::validateBitmaps(size_t* outListedCount) const
+{
+    size_t listed = 0;
+    const size_t maxBlocks = m_poolSize / BLOCK_SIZE_MIN + 1; 
+
+    for (int fl = 0; fl < FL_INDEX_COUNT; ++fl)
+    {
+        const bool flBit = (m_control->flBitmap & (1U << fl)) != 0;
+        TLSF_VALIDATE(flBit == (m_control->slBitmap[fl] != 0));
+
+        for (int sl = 0; sl < SL_INDEX_COUNT; ++sl)
+        {
+            const bool slBit = (m_control->slBitmap[fl] & (1U << sl)) != 0;
+            BlockHeader* head = m_control->blocks[fl][sl];
+
+            TLSF_VALIDATE(head != nullptr);
+            TLSF_VALIDATE(slBit == (head != &m_control->nullBlock));
+
+            BlockHeader* prev = &m_control->nullBlock;
+            size_t count = 0;
+
+            for (BlockHeader* cur = head; cur != &m_control->nullBlock; cur = cur->nextFree)
+            {
+                TLSF_VALIDATE(++count <= maxBlocks);           
+                TLSF_VALIDATE(cur->prevFree == prev);            
+                TLSF_VALIDATE(blockIsFree(cur));            
+                TLSF_VALIDATE(!blockIsPrevFree(cur));            
+
+                const size_t size = blockSize(cur);
+                TLSF_VALIDATE(size >= BLOCK_SIZE_MIN && size <= BLOCK_SIZE_MAX);
+
+                const MappingIndex idx = mappingInsert(size);
+                TLSF_VALIDATE(idx.fl == fl && idx.sl == sl);      
+
+                prev = cur;
+            }
+            listed += count;
+        }
+    }
+
+    *outListedCount = listed;
+    return true;
+}
+
+bool TlsfAllocator::validate() const
+{
+    TLSF_VALIDATE(m_control != nullptr && m_memory != nullptr);
+
+    size_t listedCount = 0;
+    if (!validateBitmaps(&listedCount)) return false;
+
+    const size_t controlSize = alignUp(sizeof(Control), ALIGN_SIZE);
+    uint8_t* poolBegin = m_memory + controlSize;
+    const size_t alignedPool = alignDown(m_poolSize, ALIGN_SIZE);
+    uint8_t* sentinelAddr = poolBegin + alignedPool - BLOCK_START_OFFSET;
+
+    BlockHeader* block = reinterpret_cast<BlockHeader*>(poolBegin);
+    BlockHeader* prev = nullptr;
+    bool prevWasFree = false;         
+
+    size_t freeCount = 0, usedCount = 0, usedBytes = 0;
+
+    while (!blockIsLast(block))
+    {
+        const size_t size = blockSize(block);
+        TLSF_VALIDATE(size >= BLOCK_SIZE_MIN);
+        TLSF_VALIDATE((size + BLOCK_HEADER_OVERHEAD) % ALIGN_SIZE == 0);         
+        TLSF_VALIDATE((reinterpret_cast<uintptr_t>(blockToPtr(block)) % ALIGN_SIZE) == 0);
+
+        TLSF_VALIDATE(blockIsPrevFree(block) == prevWasFree);
+        if (prevWasFree)
+        {
+            TLSF_VALIDATE(block->prevPhysical == prev);
+        }
+
+        const bool isFree = blockIsFree(block);
+        TLSF_VALIDATE(!(prevWasFree && isFree));       
+
+        if (isFree)
+        {
+            ++freeCount;
+
+            const MappingIndex idx = mappingInsert(size);
+            TLSF_VALIDATE(idx.fl < FL_INDEX_COUNT);
+            bool found = false;
+            for (BlockHeader* cur = m_control->blocks[idx.fl][idx.sl];
+                 cur != &m_control->nullBlock; cur = cur->nextFree)
+            {
+                if (cur == block) { found = true; break; }
+            }
+            TLSF_VALIDATE(found);
+        }
+        else
+        {
+            ++usedCount;
+            usedBytes += size;
+        }
+
+        BlockHeader* next = blockNext(block);
+        TLSF_VALIDATE(reinterpret_cast<uint8_t*>(next) > reinterpret_cast<uint8_t*>(block));
+        TLSF_VALIDATE(reinterpret_cast<uint8_t*>(next) <= sentinelAddr);
+
+        prevWasFree = isFree;
+        prev = block;
+        block = next;
+    }
+
+    TLSF_VALIDATE(reinterpret_cast<uint8_t*>(block) == sentinelAddr);
+    TLSF_VALIDATE(!blockIsFree(block));                       
+    TLSF_VALIDATE(blockIsPrevFree(block) == prevWasFree);
+    if (prevWasFree)
+    {
+        TLSF_VALIDATE(block->prevPhysical == prev);
+    }
+
+    TLSF_VALIDATE(listedCount == freeCount);
+
+    TLSF_VALIDATE(usedBytes == m_usedMemory);
+    TLSF_VALIDATE(usedCount == m_allocCount);
+
+    return true;
+}
+
+#undef TLSF_VALIDATE

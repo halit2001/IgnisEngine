@@ -43,6 +43,7 @@ public:
     static constexpr size_t BLOCK_SIZE_MIN = sizeof(BlockHeader) - sizeof(BlockHeader*);
     static_assert((BLOCK_SIZE_MIN + BLOCK_HEADER_OVERHEAD) % ALIGN_SIZE == 0, "Block size + overhead must be a multiple of ALIGN_SIZE");
     static constexpr size_t BLOCK_SIZE_MAX = size_t(1) << FL_INDEX_MAX;
+    static constexpr size_t GAP_MINIMUM = sizeof(BlockHeader);
 
     explicit TlsfAllocator(size_t poolSize);
     ~TlsfAllocator();
@@ -56,7 +57,7 @@ public:
     void* reallocate(void* ptr, size_t newSize);
     void   reset();
     bool   owns(const void* ptr) const;
-    size_t getAllocationSize(const void* ptr) const;
+    size_t getAllocationSize(void* ptr);
 
     size_t getTotalSize() const;
     size_t getUsedMemory() const;
@@ -131,9 +132,9 @@ private:
     void*        blockPrepareUsed(BlockHeader* block, size_t size); 
     void         blockTrimFree(BlockHeader* block, size_t size);
     void         blockTrimUsed(BlockHeader* block, size_t size);
+    BlockHeader* blockTrimFreeLeading(BlockHeader* block, size_t gap);
 
-    bool validateBlock(const BlockHeader* block) const;
-    bool validateBitmaps() const;
+    bool validateBitmaps(size_t* outListedCount) const;
 
     uint8_t* m_memory = nullptr; 
     size_t   m_poolSize = 0;
