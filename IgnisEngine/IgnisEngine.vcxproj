@@ -143,11 +143,13 @@
     <ClInclude Include="src\core\memory\include\FreeListAllocator.h" />
     <ClInclude Include="src\core\memory\include\LinearAllocator.h" />
     <ClInclude Include="src\core\memory\include\PoolAllocator.h" />
+    <ClInclude Include="src\core\memory\include\TlsfAllocator.h" />
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="src\core\memory\src\FreeListAllocator.cpp" />
     <ClCompile Include="src\core\memory\src\LinearAllocator.cpp" />
     <ClCompile Include="src\core\memory\src\PoolAllocator.cpp" />
+    <ClCompile Include="src\core\memory\src\TlsfAllocator.cpp" />
     <ClCompile Include="src\main.cpp" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
